@@ -1,0 +1,112 @@
+# brew tap-new uses this file to generate a PR test workflow for the new tap
+name: brew test-bot
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  # The merge queue runs the required checks again on the latest main.
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash -xeuo pipefail {0}
+
+jobs:
+  test-bot:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/homebrew/brew:main
+      options: --privileged
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@ceec4e8419bb3c97ce96e9dda7738499ed5f869d # 2026.11.14.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Homebrew Bundler RubyGems
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.set-up-homebrew.outputs.gems-path }}
+          key: ubuntu-latest-rubygems-${{ steps.set-up-homebrew.outputs.gems-hash }}
+          restore-keys: ubuntu-latest-rubygems-
+
+      - run: brew test-bot --only-cleanup-before
+
+      - run: brew test-bot --only-setup
+
+      - run: brew test-bot --only-tap-syntax
+
+  formula-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Test formula selection script
+        run: .github/scripts/changed-formulae_test.sh
+
+      - name: List formulae to build
+        id: changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          formulae="$(.github/scripts/changed-formulae.sh)"
+          echo "formulae=$formulae" >>"$GITHUB_OUTPUT"
+
+      # Replaces the checkout above with the tap, at the same commit.
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        if: steps.changed.outputs.formulae != ''
+        uses: Homebrew/actions/setup-homebrew@ceec4e8419bb3c97ce96e9dda7738499ed5f869d # 2026.11.14.1
+
+      - name: Build and test formulae
+        if: steps.changed.outputs.formulae != ''
+        env:
+          FORMULAE: ${{ steps.changed.outputs.formulae }}
+          TAP: ${{ steps.set-up-homebrew.outputs.tap-name }}
+        run: |
+          read -ra names <<<"$FORMULAE"
+          refs=()
+          for name in "${names[@]}"; do
+            refs+=("$TAP/$name")
+          done
+          brew install --build-from-source "${refs[@]}"
+          for ref in "${refs[@]}"; do
+            brew test "$ref"
+          done
+
+  test-scripts-wired:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+      - name: Every .github/scripts/*_test.sh is run by a workflow
+        run: |
+          missing=0
+          for t in .github/scripts/*_test.sh; do
+            grep -qF "$t" .github/workflows/*.yml || { echo "::error file=$t::no workflow runs $t"; missing=1; }
+          done
+          exit "$missing"
